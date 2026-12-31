@@ -31,6 +31,7 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.inventory.InventoryType;
@@ -108,6 +109,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private int toolEfficiencyLevel = 3;
     private int beefAmount = 16;
     private int torchAmount = 64;
+    private int scaffoldingAmount = 64;
     private double workerPayMultiplier = 1.0;
     private double stateFleaBuyRatio = 0.60;
     private double stateFleaFallbackSellMult = 2.40;
@@ -206,6 +208,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         toolEfficiencyLevel = Math.max(0, Math.min(5, getConfig().getInt("tool-efficiency-level", 3)));
         beefAmount = Math.max(0, Math.min(64, getConfig().getInt("beef-amount", 16)));
         torchAmount = Math.max(0, Math.min(64, getConfig().getInt("torch-amount", 64)));
+        scaffoldingAmount = Math.max(0, Math.min(64, getConfig().getInt("scaffolding-amount", 64)));
         workerPayMultiplier = Math.max(0.0, getConfig().getDouble("worker-pay-multiplier", 1.0));
         stateFleaBuyRatio = Math.max(0.1, Math.min(1.0, getConfig().getDouble("state-flea-buy-ratio", 0.60)));
         stateFleaFallbackSellMult = Math.max(1.0, getConfig().getDouble("state-flea-fallback-sell-mult", 2.40));
@@ -383,6 +386,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         list.add(makeKitItem(Material.SHEARS, "&bState-Issued Quarry Shears", false));
         if (beefAmount > 0) list.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
         if (torchAmount > 0) list.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
+        if (scaffoldingAmount > 0) list.add(makeKitSupply(Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding"));
         return list;
     }
 
@@ -635,8 +639,13 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         Player p = event.getPlayer();
         if (!isQuarryWorld(p.getWorld())) return;
         if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        if (event.getBlock().getType() == Material.SCAFFOLDING) {
+            event.setDropItems(false);
+            event.setExpToDrop(0);
+            return;
+        }
         ItemStack hand = p.getInventory().getItemInMainHand();
-        if (!isKitItem(hand) || hand.getType() == Material.COOKED_BEEF || hand.getType() == Material.TORCH) {
+        if (!isKitItem(hand) || hand.getType() == Material.COOKED_BEEF || hand.getType() == Material.TORCH || hand.getType() == Material.SCAFFOLDING) {
             event.setCancelled(true);
             long now = System.currentTimeMillis();
             if (now - lastToolWarnMs.getOrDefault(p.getUniqueId(), 0L) >= 2500L) {
@@ -658,6 +667,14 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onItemSpawn(ItemSpawnEvent event) {
+        if (!isQuarryWorld(event.getLocation().getWorld())) return;
+        if (event.getEntity().getItemStack().getType() == Material.SCAFFOLDING) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPickup(EntityPickupItemEvent event) {
         if (!(event.getEntity() instanceof Player p)) return;
         if (!isQuarryWorld(p.getWorld())) return;
@@ -666,6 +683,11 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         Item itemEntity = event.getItem();
         ItemStack stack = itemEntity.getItemStack();
         if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) return;
+        if (stack.getType() == Material.SCAFFOLDING) {
+            event.setCancelled(true);
+            itemEntity.remove();
+            return;
+        }
         if (isKitItem(stack) || isDroppedItem(stack)) return;
 
         int qty = stack.getAmount();

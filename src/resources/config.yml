@@ -10,6 +10,7 @@ daily-shift-enabled: true
 tool-efficiency-level: 3
 beef-amount: 16
 torch-amount: 64
+scaffolding-amount: 64
 
 # Worker payout multiplier relative to /vendor base Sell price
 worker-pay-multiplier: 1.0
