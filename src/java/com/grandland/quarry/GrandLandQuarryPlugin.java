@@ -46,6 +46,8 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.RegisteredServiceProvider;
@@ -104,6 +106,8 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private NamespacedKey droppedKey;
 
     private String quarryWorldName = "resource_world";
+    private String netherWorldName = "resource_world_nether";
+    private String activeSite = "OVERWORLD";
     private String exitWorldName = "world";
     private boolean dailyShiftEnabled = true;
     private int toolEfficiencyLevel = 3;
@@ -203,6 +207,8 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private void loadSettings() {
         reloadConfig();
         quarryWorldName = getConfig().getString("world", "resource_world");
+        netherWorldName = getConfig().getString("nether-world", "resource_world_nether");
+        activeSite = getConfig().getString("active-site", "OVERWORLD").trim().toUpperCase(Locale.ROOT);
         exitWorldName = getConfig().getString("exit-world", "world");
         dailyShiftEnabled = getConfig().getBoolean("daily-shift-enabled", true);
         toolEfficiencyLevel = Math.max(0, Math.min(5, getConfig().getInt("tool-efficiency-level", 3)));
@@ -264,7 +270,8 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     }
 
     private boolean isQuarryWorld(World w) {
-        return w != null && w.getName().equalsIgnoreCase(quarryWorldName);
+        return w != null && (w.getName().equalsIgnoreCase(quarryWorldName)
+            || w.getName().equalsIgnoreCase(netherWorldName));
     }
 
     private String todayStr() {
@@ -477,6 +484,10 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
         p.updateInventory();
         activeWorkers.add(uid);
+        if (p.getWorld().getName().equalsIgnoreCase(netherWorldName)) {
+            p.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, 20 * 60 * 60, 0, false, false, true));
+            p.sendMessage(color("&8[&cNether Quarry&8] &6Fire Resistance &7active while working the State Nether Expedition."));
+        }
         p.playSound(p.getLocation(), Sound.ITEM_ARMOR_EQUIP_DIAMOND, 0.8f, 1.1f);
         sendQuarryBriefing(p);
     }
@@ -488,6 +499,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
         saveRemainingShiftTools(p);
         restoreSnapshot(p);
+        p.removePotionEffect(PotionEffectType.FIRE_RESISTANCE);
         p.sendMessage(color("&8[&aQuarry&8] &aClocked out! &7Your original inventory and gear have been restored."));
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.0f);
     }
@@ -945,6 +957,13 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
                 p.sendMessage(color("&8[&aQuarry&8] &eYou've already finished today's Quarry shift! &7Come back tomorrow for a fresh set of State-Issued tools."));
                 return true;
             }
+            if (activeSite.equals("NETHER")) {
+                World nw = Bukkit.getWorld(netherWorldName);
+                if (nw != null) {
+                    p.teleport(nw.getSpawnLocation());
+                    return true;
+                }
+            }
             p.performCommand("resource");
             return true;
         }
@@ -1029,6 +1048,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         if (now - cachedBriefingAtMs > 15_000L) {
             List<String> lines = new ArrayList<>();
             lines.add(color("&8━━━━━━ &a&lQuarry Shift Briefing &8━━━━━━"));
+            lines.add(color(" &7Active Site: " + (activeSite.equals("NETHER") ? "&c&lNether Expedition &7(Fire Res active)" : "&aOverworld Quarry")));
             if (priorityMaterial != null && priorityBonusMultiplier > 1.001) {
                 int bonusPct = (int) Math.round((priorityBonusMultiplier - 1.0) * 100.0);
                 lines.add(color(" &6🏛 Priority Contract: &e" + prettyMat(priorityMaterial) + " &a(+" + bonusPct + "% Quarry Bonus Pay!)"));

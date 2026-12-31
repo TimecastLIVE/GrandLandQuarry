@@ -1,6 +1,8 @@
 # GrandLandQuarry Configuration
 # Runs inside the peaceful Resource World (resource_world).
 world: "resource_world"
+nether-world: "resource_world_nether"
+active-site: "OVERWORLD"
 exit-world: "world"
 
 # 1 shift per calendar day (server local time)
