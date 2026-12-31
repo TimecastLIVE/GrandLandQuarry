@@ -1,0 +1,24 @@
+name: GrandLandQuarry
+version: 1.0.4
+main: com.grandland.quarry.GrandLandQuarryPlugin
+api-version: '1.21'
+description: State-issued daily Resource World Quarry shifts with automatic /orders & State /flea shipping
+author: GrandLand
+softdepend:
+  - Vault
+  - EconomyShopGUI-Premium
+  - GrandLandFleaMarket
+  - GrandLandGov
+  - Jobs
+commands:
+  quarry:
+    description: Enter or manage your daily State Quarry & Reserve shift
+    usage: /quarry [enter|status|leave|reset [player]|reload]
+    aliases: [reserve, quarryshift, shift]
+permissions:
+  grandlandquarry.use:
+    description: Work daily Resource World Quarry shifts
+    default: true
+  grandlandquarry.admin:
+    description: Bypass daily shift limit, reset player shifts, and reload config
+    default: op

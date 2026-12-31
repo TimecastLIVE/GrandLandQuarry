@@ -1,0 +1,961 @@
+package com.grandland.quarry;
+
+import com.gamingmesh.jobs.api.JobsPaymentEvent;
+import com.gamingmesh.jobs.container.CurrencyType;
+import net.md_5.bungee.api.ChatMessageType;
+import net.md_5.bungee.api.chat.TextComponent;
+import net.milkbowl.vault.economy.Economy;
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
+import org.bukkit.boss.BossBar;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Item;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerItemBreakEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.RegisteredServiceProvider;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.io.File;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+
+    private static final DecimalFormat MONEY_FMT = new DecimalFormat("0.00", DecimalFormatSymbols.getInstance(Locale.US));
+
+    private static final Set<String> BLOCKED_COMMANDS = Set.of(
+        "flea", "fleamarket", "fm", "ah", "auction", "orders", "order",
+        "trade", "accepttrade", "company", "corp", "co", "companies",
+        "extract", "extraction", "ex", "raid", "raids",
+        "pshop", "playershop", "shop", "vendor", "sell", "sellall", "sellhand", "sellgui",
+        "ec", "enderchest", "ender", "pv", "backpack", "mail", "kit", "kits",
+        "give", "trash", "disposal", "craft", "workbench", "wb", "anvil",
+        "grindstone", "smithingtable", "stonecutter", "loom", "cartographytable"
+    );
+    private static final Set<String> BLOCKED_CMI_SUBCOMMANDS = Set.of(
+        "ec", "ender", "enderchest", "kit", "kits", "mail", "trash",
+        "workbench", "wb", "craft", "anvil", "trade"
+    );
+    private static final Set<InventoryType> BLOCKED_CONTAINERS = EnumSet.of(
+        InventoryType.CHEST,
+        InventoryType.BARREL,
+        InventoryType.ENDER_CHEST,
+        InventoryType.SHULKER_BOX,
+        InventoryType.HOPPER,
+        InventoryType.DISPENSER,
+        InventoryType.DROPPER,
+        InventoryType.FURNACE,
+        InventoryType.BLAST_FURNACE,
+        InventoryType.SMOKER
+    );
+
+    private NamespacedKey kitKey;
+    private NamespacedKey droppedKey;
+
+    private String quarryWorldName = "resource_world";
+    private String exitWorldName = "world";
+    private boolean dailyShiftEnabled = true;
+    private int toolEfficiencyLevel = 3;
+    private int beefAmount = 16;
+    private int torchAmount = 64;
+    private double workerPayMultiplier = 1.0;
+    private double stateFleaBuyRatio = 0.60;
+    private double stateFleaFallbackSellMult = 2.40;
+    private boolean disableJobsCashKeepXp = true;
+    private boolean blockContainers = true;
+
+    private File dataFile;
+    private File eventsFile;
+    private YamlConfiguration dataCfg;
+    private File snapshotsDir;
+
+    // Reflection hooks for GrandLandFleaMarket
+    private Plugin fleaPlugin;
+    private Method fleaDeliverOrder;
+    private Method fleaAddStateListing;
+    private Method fleaGetBuyUnit;
+    private Method fleaGetSellUnit;
+
+    // Reflection hooks for EconomyShopGUI fallback
+    private Method esguiGetSellPrice;
+    private Method sellPriceGetPrices;
+
+    // Per-player batched actionbar counters (cleared every 2.5s)
+    private static final class BatchNotice {
+        double earned;
+        int shippedFlea;
+        int shippedOrders;
+        long lastActivityMs;
+    }
+    private final Map<UUID, BatchNotice> batches = new ConcurrentHashMap<>();
+    private final Map<UUID, BossBar> shiftBars = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastToolWarnMs = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastFundWarnMs = new ConcurrentHashMap<>();
+    private final Set<UUID> activeWorkers = ConcurrentHashMap.newKeySet();
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        this.kitKey = new NamespacedKey(this, "gl_quarry_kit");
+        this.droppedKey = new NamespacedKey(this, "gl_quarry_dropped");
+        this.snapshotsDir = new File(getDataFolder(), "snapshots");
+        if (!snapshotsDir.exists()) snapshotsDir.mkdirs();
+        this.dataFile = new File(getDataFolder(), "data.yml");
+        this.eventsFile = new File(getDataFolder(), "events.jsonl");
+
+        loadSettings();
+        loadData();
+        hookFleaAndShop();
+
+        if (getCommand("quarry") != null) {
+            getCommand("quarry").setExecutor(this);
+            getCommand("quarry").setTabCompleter(this);
+        }
+        Bukkit.getPluginManager().registerEvents(this, this);
+
+        // Actionbar payout batcher (every 2 seconds)
+        Bukkit.getScheduler().runTaskTimer(this, this::flushBatches, 40L, 40L);
+
+        // Re-handle any players already inside resource_world on live reload
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (isQuarryWorld(p.getWorld())) {
+                activeWorkers.add(p.getUniqueId());
+            } else if (hasSnapshot(p.getUniqueId())) {
+                restoreSnapshot(p);
+            }
+        }
+        getLogger().info("GrandLandQuarry v" + getDescription().getVersion() + " enabled (world=" + quarryWorldName + ").");
+    }
+
+    @Override
+    public void onDisable() {
+        // Safely restore any online worker's real inventory on shutdown
+        for (BossBar bar : shiftBars.values()) {
+            bar.removeAll();
+        }
+        shiftBars.clear();
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (hasSnapshot(p.getUniqueId())) {
+                saveRemainingShiftTools(p);
+                restoreSnapshot(p);
+            }
+        }
+        saveData();
+    }
+
+    private void loadSettings() {
+        reloadConfig();
+        quarryWorldName = getConfig().getString("world", "resource_world");
+        exitWorldName = getConfig().getString("exit-world", "world");
+        dailyShiftEnabled = getConfig().getBoolean("daily-shift-enabled", true);
+        toolEfficiencyLevel = Math.max(0, Math.min(5, getConfig().getInt("tool-efficiency-level", 3)));
+        beefAmount = Math.max(0, Math.min(64, getConfig().getInt("beef-amount", 16)));
+        torchAmount = Math.max(0, Math.min(64, getConfig().getInt("torch-amount", 64)));
+        workerPayMultiplier = Math.max(0.0, getConfig().getDouble("worker-pay-multiplier", 1.0));
+        stateFleaBuyRatio = Math.max(0.1, Math.min(1.0, getConfig().getDouble("state-flea-buy-ratio", 0.60)));
+        stateFleaFallbackSellMult = Math.max(1.0, getConfig().getDouble("state-flea-fallback-sell-mult", 2.40));
+        disableJobsCashKeepXp = getConfig().getBoolean("disable-jobs-cash-keep-xp", true);
+        blockContainers = getConfig().getBoolean("block-containers", true);
+    }
+
+    private void loadData() {
+        dataCfg = dataFile.exists() ? YamlConfiguration.loadConfiguration(dataFile) : new YamlConfiguration();
+    }
+
+    private void saveData() {
+        if (dataCfg == null) return;
+        try {
+            dataCfg.save(dataFile);
+        } catch (IOException e) {
+            getLogger().warning("Failed saving data.yml: " + e.getMessage());
+        }
+    }
+
+    private void hookFleaAndShop() {
+        Plugin fm = Bukkit.getPluginManager().getPlugin("GrandLandFleaMarket");
+        if (fm != null && fm.isEnabled()) {
+            try {
+                this.fleaPlugin = fm;
+                this.fleaDeliverOrder = fm.getClass().getMethod("deliverQuarryItemToBestOrder", Player.class, ItemStack.class);
+                this.fleaAddStateListing = fm.getClass().getMethod("addStateListing", ItemStack.class, double.class);
+                this.fleaGetBuyUnit = fm.getClass().getMethod("getShopBuyUnitPublic", OfflinePlayer.class, ItemStack.class);
+                this.fleaGetSellUnit = fm.getClass().getMethod("getShopSellUnitPublic", OfflinePlayer.class, ItemStack.class);
+                getLogger().info("Hooked GrandLandFleaMarket API (orders + State listings + vendor pricing).");
+            } catch (Throwable t) {
+                getLogger().warning("GrandLandFleaMarket quarry hooks unavailable (update FleaMarket to v1.9.19+): " + t.getMessage());
+                this.fleaPlugin = null;
+            }
+        }
+        try {
+            Class<?> hookClass = Class.forName("me.gypopo.economyshopgui.api.EconomyShopGUIHook");
+            Class<?> sellPriceClass = Class.forName("me.gypopo.economyshopgui.api.objects.SellPrice");
+            this.esguiGetSellPrice = hookClass.getMethod("getSellPrice", OfflinePlayer.class, ItemStack.class);
+            this.sellPriceGetPrices = sellPriceClass.getMethod("getPrices");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private Economy getEconomy() {
+        RegisteredServiceProvider<Economy> rsp = Bukkit.getServicesManager().getRegistration(Economy.class);
+        return rsp != null ? rsp.getProvider() : null;
+    }
+
+    private boolean isQuarryWorld(World w) {
+        return w != null && w.getName().equalsIgnoreCase(quarryWorldName);
+    }
+
+    private String todayStr() {
+        return LocalDate.now().toString();
+    }
+
+    private String shiftPath(UUID uuid) {
+        return "shifts." + uuid.toString();
+    }
+
+    private File snapshotFile(UUID uuid) {
+        return new File(snapshotsDir, uuid.toString() + ".yml");
+    }
+
+    private boolean hasSnapshot(UUID uuid) {
+        return snapshotFile(uuid).exists();
+    }
+
+    private boolean saveSnapshot(Player p) {
+        File f = snapshotFile(p.getUniqueId());
+        if (f.exists()) return true; // Never overwrite an existing saved snapshot!
+        YamlConfiguration yml = new YamlConfiguration();
+        PlayerInventory inv = p.getInventory();
+        yml.set("storage", Arrays.asList(inv.getStorageContents()));
+        yml.set("armor", Arrays.asList(inv.getArmorContents()));
+        yml.set("offhand", inv.getItemInOffHand());
+        yml.set("name", p.getName());
+        yml.set("saved-at", System.currentTimeMillis());
+        try {
+            yml.save(f);
+            return true;
+        } catch (IOException e) {
+            getLogger().severe("Failed saving snapshot for " + p.getName() + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void restoreSnapshot(Player p) {
+        File f = snapshotFile(p.getUniqueId());
+        if (!f.exists()) return;
+        YamlConfiguration yml = YamlConfiguration.loadConfiguration(f);
+        PlayerInventory inv = p.getInventory();
+        inv.clear();
+        List<?> storageRaw = yml.getList("storage");
+        if (storageRaw != null) {
+            ItemStack[] storage = new ItemStack[inv.getStorageContents().length];
+            for (int i = 0; i < Math.min(storage.length, storageRaw.size()); i++) {
+                Object o = storageRaw.get(i);
+                if (o instanceof ItemStack is) storage[i] = is;
+            }
+            inv.setStorageContents(storage);
+        }
+        List<?> armorRaw = yml.getList("armor");
+        if (armorRaw != null) {
+            ItemStack[] armor = new ItemStack[4];
+            for (int i = 0; i < Math.min(4, armorRaw.size()); i++) {
+                Object o = armorRaw.get(i);
+                if (o instanceof ItemStack is) armor[i] = is;
+            }
+            inv.setArmorContents(armor);
+        }
+        Object off = yml.get("offhand");
+        inv.setItemInOffHand(off instanceof ItemStack is ? is : null);
+        p.updateInventory();
+        f.delete();
+        activeWorkers.remove(p.getUniqueId());
+    }
+
+    private ItemStack makeKitItem(Material mat, String displayName, boolean enchantEff) {
+        ItemStack is = new ItemStack(mat, 1);
+        ItemMeta meta = is.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(color(displayName));
+            meta.setLore(Collections.singletonList(color("&8State-Issued Quarry Kit · Removed on exit")));
+            if (enchantEff && toolEfficiencyLevel > 0) {
+                Enchantment eff = Enchantment.getByName("EFFICIENCY");
+                if (eff == null) eff = Enchantment.getByName("DIG_SPEED");
+                if (eff != null) {
+                    meta.addEnchant(eff, toolEfficiencyLevel, true);
+                }
+            }
+            meta.getPersistentDataContainer().set(kitKey, PersistentDataType.BYTE, (byte) 1);
+            is.setItemMeta(meta);
+        }
+        return is;
+    }
+
+    private ItemStack makeKitSupply(Material mat, int amount, String displayName) {
+        ItemStack is = new ItemStack(mat, amount);
+        ItemMeta meta = is.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(color(displayName));
+            meta.getPersistentDataContainer().set(kitKey, PersistentDataType.BYTE, (byte) 1);
+            is.setItemMeta(meta);
+        }
+        return is;
+    }
+
+    private boolean isKitItem(ItemStack is) {
+        if (is == null || is.getType() == Material.AIR || !is.hasItemMeta()) return false;
+        ItemMeta meta = is.getItemMeta();
+        return meta != null && meta.getPersistentDataContainer().has(kitKey, PersistentDataType.BYTE);
+    }
+
+    private boolean isDroppedItem(ItemStack is) {
+        if (is == null || is.getType() == Material.AIR || !is.hasItemMeta()) return false;
+        ItemMeta meta = is.getItemMeta();
+        return meta != null && meta.getPersistentDataContainer().has(droppedKey, PersistentDataType.BYTE);
+    }
+
+    private List<ItemStack> buildFreshKit() {
+        List<ItemStack> list = new ArrayList<>();
+        list.add(makeKitItem(Material.DIAMOND_PICKAXE, "&bState-Issued Quarry Pickaxe", true));
+        list.add(makeKitItem(Material.DIAMOND_SHOVEL, "&bState-Issued Quarry Shovel", true));
+        list.add(makeKitItem(Material.DIAMOND_AXE, "&bState-Issued Quarry Axe", true));
+        list.add(makeKitItem(Material.DIAMOND_HOE, "&bState-Issued Quarry Hoe", true));
+        list.add(makeKitItem(Material.DIAMOND_SWORD, "&bState-Issued Quarry Sword", false));
+        list.add(makeKitItem(Material.SHEARS, "&bState-Issued Quarry Shears", false));
+        if (beefAmount > 0) list.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
+        if (torchAmount > 0) list.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
+        return list;
+    }
+
+    private int countRemainingTools(Inventory inv) {
+        int count = 0;
+        for (ItemStack is : inv.getStorageContents()) {
+            if (isKitItem(is) && isToolMaterial(is.getType())) count++;
+        }
+        return count;
+    }
+
+    private boolean isToolMaterial(Material m) {
+        return m == Material.DIAMOND_PICKAXE
+            || m == Material.DIAMOND_SHOVEL
+            || m == Material.DIAMOND_AXE
+            || m == Material.DIAMOND_HOE
+            || m == Material.DIAMOND_SWORD
+            || m == Material.SHEARS;
+    }
+
+    private void saveRemainingShiftTools(Player p) {
+        String base = shiftPath(p.getUniqueId());
+        List<ItemStack> tools = new ArrayList<>();
+        for (ItemStack is : p.getInventory().getStorageContents()) {
+            if (isKitItem(is) && isToolMaterial(is.getType())) {
+                tools.add(is.clone());
+            }
+        }
+        dataCfg.set(base + ".date", todayStr());
+        dataCfg.set(base + ".tools", tools);
+        dataCfg.set(base + ".completed", tools.isEmpty());
+        saveData();
+    }
+
+    private void enterQuarryShift(Player p) {
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) {
+            return;
+        }
+        UUID uid = p.getUniqueId();
+        String base = shiftPath(uid);
+        String today = todayStr();
+        String savedDate = dataCfg.getString(base + ".date", "");
+        boolean completedToday = dailyShiftEnabled && today.equals(savedDate) && dataCfg.getBoolean(base + ".completed", false);
+
+        if (completedToday && !p.hasPermission("grandlandquarry.admin")) {
+            p.sendMessage(color("&8[&aQuarry&8] &eYou've already finished today's Quarry shift! &7Come back tomorrow for a fresh set of State-Issued tools."));
+            sendToExit(p);
+            return;
+        }
+
+        if (!saveSnapshot(p)) {
+            p.sendMessage(color("&8[&aQuarry&8] &cCould not safely save your inventory — teleport cancelled."));
+            sendToExit(p);
+            return;
+        }
+
+        // Issue fresh kit on a new day, or resume remaining tools if player left early today
+        List<ItemStack> kit;
+        if (today.equals(savedDate) && dataCfg.isList(base + ".tools")) {
+            kit = new ArrayList<>();
+            for (Object o : dataCfg.getList(base + ".tools", Collections.emptyList())) {
+                if (o instanceof ItemStack is && is.getType() != Material.AIR) kit.add(is.clone());
+            }
+            if (kit.isEmpty()) {
+                kit = buildFreshKit();
+            } else {
+                if (beefAmount > 0) kit.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
+                if (torchAmount > 0) kit.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
+            }
+            p.sendMessage(color("&8[&aQuarry&8] &aResumed today's Quarry shift! &7Your real gear is safely stored & restored on exit."));
+        } else {
+            kit = buildFreshKit();
+            dataCfg.set(base + ".date", today);
+            dataCfg.set(base + ".completed", false);
+            dataCfg.set(base + ".earned-today", 0.0);
+            dataCfg.set(base + ".shipped-today", 0);
+            saveData();
+            p.sendMessage(color("&8[&aQuarry&8] &a&lClocked In! &7Your real gear is safely stored & restored when you leave."));
+            p.sendMessage(color("&8[&aQuarry&8] &7Use your &bState-Issued Tools &7— every pickup auto-ships to &e/orders &7or &e/flea (State) &7and pays you &aimmediately&7!"));
+        }
+
+        PlayerInventory inv = p.getInventory();
+        inv.clear();
+        inv.setArmorContents(new ItemStack[4]);
+        inv.setItemInOffHand(null);
+        for (int i = 0; i < kit.size() && i < 36; i++) {
+            inv.setItem(i, kit.get(i));
+        }
+        p.updateInventory();
+        activeWorkers.add(uid);
+        p.playSound(p.getLocation(), Sound.ITEM_ARMOR_EQUIP_DIAMOND, 0.8f, 1.1f);
+    }
+
+    private void exitQuarryShift(Player p) {
+        if (!hasSnapshot(p.getUniqueId())) {
+            activeWorkers.remove(p.getUniqueId());
+            return;
+        }
+        saveRemainingShiftTools(p);
+        restoreSnapshot(p);
+        p.sendMessage(color("&8[&aQuarry&8] &aClocked out! &7Your original inventory and gear have been restored."));
+        p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.0f);
+    }
+
+    private void sendToExit(Player p) {
+        World exit = Bukkit.getWorld(exitWorldName);
+        if (exit == null && !Bukkit.getWorlds().isEmpty()) exit = Bukkit.getWorlds().get(0);
+        if (exit != null) {
+            Location spawn = exit.getSpawnLocation();
+            Bukkit.getScheduler().runTask(this, () -> p.teleport(spawn));
+        }
+    }
+
+    // -------------------- Events --------------------
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onWorldChange(PlayerChangedWorldEvent event) {
+        Player p = event.getPlayer();
+        boolean nowIn = isQuarryWorld(p.getWorld());
+        boolean wasIn = isQuarryWorld(event.getFrom());
+        if (nowIn && !wasIn) {
+            enterQuarryShift(p);
+        } else if (!nowIn && wasIn) {
+            removeShiftBar(p.getUniqueId());
+            exitQuarryShift(p);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        Player p = event.getPlayer();
+        if (isQuarryWorld(p.getWorld())) {
+            activeWorkers.add(p.getUniqueId());
+            if (!hasSnapshot(p.getUniqueId())) {
+                enterQuarryShift(p);
+            }
+        } else if (hasSnapshot(p.getUniqueId())) {
+            restoreSnapshot(p);
+            p.sendMessage(color("&8[&aQuarry&8] &aYour stored inventory was safely restored."));
+        }
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        Player p = event.getPlayer();
+        batches.remove(p.getUniqueId());
+        removeShiftBar(p.getUniqueId());
+        if (hasSnapshot(p.getUniqueId())) {
+            saveRemainingShiftTools(p);
+            restoreSnapshot(p);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onPlayerDeath(PlayerDeathEvent event) {
+        Player p = event.getEntity();
+        if (!isQuarryWorld(p.getWorld())) return;
+        event.getDrops().removeIf(this::isKitItem);
+        event.setKeepInventory(true);
+        event.getDrops().clear();
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerRespawn(PlayerRespawnEvent event) {
+        Player p = event.getPlayer();
+        if (hasSnapshot(p.getUniqueId()) && !isQuarryWorld(event.getRespawnLocation().getWorld())) {
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (p.isOnline() && !isQuarryWorld(p.getWorld())) {
+                    exitQuarryShift(p);
+                }
+            }, 2L);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPlayerDrop(PlayerDropItemEvent event) {
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        ItemStack stack = event.getItemDrop().getItemStack();
+        if (isKitItem(stack)) {
+            event.setCancelled(true);
+            p.sendMessage(color("&8[&aQuarry&8] &cState-Issued tools can't be dropped! Leave via &e/spawn &cto restore your gear."));
+            return;
+        }
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.getPersistentDataContainer().set(droppedKey, PersistentDataType.BYTE, (byte) 1);
+            stack.setItemMeta(meta);
+            event.getItemDrop().setItemStack(stack);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onCommandPreprocess(PlayerCommandPreprocessEvent event) {
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        String msg = event.getMessage();
+        if (msg == null || !msg.startsWith("/")) return;
+        String[] parts = msg.substring(1).trim().split("\\s+");
+        if (parts.length == 0 || parts[0].isEmpty()) return;
+        String root = parts[0].toLowerCase(Locale.ROOT);
+        int colon = root.indexOf(':');
+        if (colon >= 0 && colon + 1 < root.length()) {
+            root = root.substring(colon + 1);
+        }
+        boolean blocked = BLOCKED_COMMANDS.contains(root);
+        if (!blocked && root.equals("cmi") && parts.length >= 2) {
+            blocked = BLOCKED_CMI_SUBCOMMANDS.contains(parts[1].toLowerCase(Locale.ROOT));
+        }
+        if (blocked) {
+            event.setCancelled(true);
+            p.sendMessage(color("&8[&aQuarry&8] &cMarket, storage & crafting commands are disabled during a Quarry shift &7(your real inventory is safely stored — leave via &e/quarry leave &7first!)."));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onInventoryOpen(InventoryOpenEvent event) {
+        if (!blockContainers || !(event.getPlayer() instanceof Player p)) return;
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        if (BLOCKED_CONTAINERS.contains(event.getInventory().getType())) {
+            event.setCancelled(true);
+            p.sendMessage(color("&8[&aQuarry&8] &cContainers are disabled inside the Resource World! &7Every block you pick up auto-ships to &e/orders &7or &e/flea&7."));
+        }
+    }
+
+    @EventHandler
+    public void onItemBreak(PlayerItemBreakEvent event) {
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (!isKitItem(event.getBrokenItem())) return;
+        String toolName = event.getBrokenItem().getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (!p.isOnline()) return;
+            int left = countRemainingTools(p.getInventory());
+            saveRemainingShiftTools(p);
+            if (left <= 0) {
+                p.sendMessage(color("&8[&aQuarry&8] &6&lShift Complete! &aAll State-Issued tools used. Returning your gear tomorrow for another shift!"));
+                sendToExit(p);
+            } else {
+                p.sendMessage(color("&8[&aQuarry&8] &eYour " + toolName + " broke! &7(" + left + " tool(s) left in today's shift.)"));
+            }
+        });
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent event) {
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        if (!isKitItem(hand) || hand.getType() == Material.COOKED_BEEF || hand.getType() == Material.TORCH) {
+            event.setCancelled(true);
+            long now = System.currentTimeMillis();
+            if (now - lastToolWarnMs.getOrDefault(p.getUniqueId(), 0L) >= 2500L) {
+                lastToolWarnMs.put(p.getUniqueId(), now);
+                p.sendMessage(color("&8[&aQuarry&8] &eUse a &aState-Issued tool &eto mine here! &7(No fist mining.)"));
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onJobsPayment(JobsPaymentEvent event) {
+        if (!disableJobsCashKeepXp) return;
+        OfflinePlayer off = event.getPlayer();
+        if (off == null || !off.isOnline()) return;
+        Player p = off.getPlayer();
+        if (p == null || !isQuarryWorld(p.getWorld())) return;
+        event.set(CurrencyType.MONEY, 0.0);
+        event.setAmount(0.0);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPickup(EntityPickupItemEvent event) {
+        if (!(event.getEntity() instanceof Player p)) return;
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+
+        Item itemEntity = event.getItem();
+        ItemStack stack = itemEntity.getItemStack();
+        if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) return;
+        if (isKitItem(stack) || isDroppedItem(stack)) return;
+
+        int qty = stack.getAmount();
+        int deliveredOrders = 0;
+        double paidOrders = 0.0;
+        ItemStack remaining = stack.clone();
+
+        // 1. Try open Buy Orders (/orders) first (buyer escrow pays worker 100%, 0% tax)
+        if (fleaPlugin != null && fleaDeliverOrder != null) {
+            try {
+                double[] res = (double[]) fleaDeliverOrder.invoke(fleaPlugin, p, remaining);
+                if (res != null && res.length >= 2) {
+                    deliveredOrders = (int) Math.round(res[0]);
+                    paidOrders = res[1];
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        int remQty = qty - deliveredOrders;
+        int listedFlea = 0;
+        double paidState = 0.0;
+
+        // 2. Any remaining units -> State pays worker immediately & auto-lists onto /flea under "State"
+        if (remQty > 0) {
+            remaining.setAmount(remQty);
+            double sellUnit = queryShopSellUnit(p, remaining);
+            double buyUnit = queryShopBuyUnit(p, remaining);
+            if (sellUnit > 0.0) {
+                paidState = round2(sellUnit * remQty * workerPayMultiplier);
+                if (paidState > 0.0 && !withdrawFromStateFund("Quarry payroll (" + p.getName() + ")", paidState)) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastFundWarnMs.getOrDefault(p.getUniqueId(), 0L) >= 10_000L) {
+                        lastFundWarnMs.put(p.getUniqueId(), now);
+                        p.sendMessage(color("&8[&cState Quarry&8] &cThe State Fund is out of cash! Quarry payouts are paused until State /flea sales or taxes replenish it."));
+                    }
+                    return;
+                }
+                Economy econ = getEconomy();
+                if (econ != null && paidState > 0.0) {
+                    econ.depositPlayer(p, paidState);
+                }
+                double listUnit = buyUnit > 0.0
+                    ? (buyUnit * stateFleaBuyRatio)
+                    : (sellUnit * stateFleaFallbackSellMult);
+                double listTotal = Math.max(0.01, round2(listUnit * remQty));
+                if (fleaPlugin != null && fleaAddStateListing != null) {
+                    try {
+                        fleaAddStateListing.invoke(fleaPlugin, remaining, listTotal);
+                        listedFlea = remQty;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } else {
+                // Non-vendorable item: let player pick it up normally if not a kit item
+                if (deliveredOrders > 0) {
+                    remaining.setAmount(remQty);
+                    itemEntity.setItemStack(remaining);
+                    recordBatch(p.getUniqueId(), paidOrders, 0, deliveredOrders);
+                }
+                return;
+            }
+        }
+
+        // Everything was shipped — cancel pickup & remove entity!
+        event.setCancelled(true);
+        itemEntity.remove();
+        double totalPaid = round2(paidOrders + paidState);
+        recordBatch(p.getUniqueId(), totalPaid, listedFlea, deliveredOrders);
+
+        String base = shiftPath(p.getUniqueId());
+        dataCfg.set(base + ".earned-today", round2(dataCfg.getDouble(base + ".earned-today", 0.0) + totalPaid));
+        dataCfg.set(base + ".shipped-today", dataCfg.getInt(base + ".shipped-today", 0) + listedFlea + deliveredOrders);
+    }
+
+    private boolean withdrawFromStateFund(String detail, double amount) {
+        if (amount <= 0.0) return true;
+        Plugin gov = Bukkit.getPluginManager().getPlugin("GrandLandGov");
+        if (gov == null || !gov.isEnabled()) return true; // standalone fallback if Gov plugin isn't installed
+        try {
+            Method m = gov.getClass().getMethod("withdrawPublicWorks", String.class, String.class, double.class);
+            Object res = m.invoke(gov, "State Quarry", detail, amount);
+            return !(res instanceof Boolean b) || b;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private void recordBatch(UUID uid, double earned, int fleaQty, int orderQty) {
+        BatchNotice b = batches.computeIfAbsent(uid, k -> new BatchNotice());
+        b.earned = round2(b.earned + earned);
+        b.shippedFlea += fleaQty;
+        b.shippedOrders += orderQty;
+        b.lastActivityMs = System.currentTimeMillis();
+    }
+
+    private void removeShiftBar(UUID uid) {
+        BossBar bar = shiftBars.remove(uid);
+        if (bar != null) bar.removeAll();
+    }
+
+    private void updateShiftBar(Player p, double lastEarned, int lastFlea, int lastOrders) {
+        UUID uid = p.getUniqueId();
+        String base = shiftPath(uid);
+        String savedDate = dataCfg.getString(base + ".date", "");
+        double earnedToday = todayStr().equals(savedDate) ? dataCfg.getDouble(base + ".earned-today", 0.0) : 0.0;
+        int shippedToday = todayStr().equals(savedDate) ? dataCfg.getInt(base + ".shipped-today", 0) : 0;
+
+        String title = color("&a&lQuarry Shift &8| &a+⛃" + MONEY_FMT.format(lastEarned)
+            + " &8(&e" + lastFlea + " /flea"
+            + (lastOrders > 0 ? " &8· &a" + lastOrders + " /orders" : "")
+            + "&8) &8| &7Today: &6⛃" + MONEY_FMT.format(earnedToday)
+            + " &8(&f" + shippedToday + " shipped&8)");
+        BossBar bar = shiftBars.computeIfAbsent(uid, k -> {
+            BossBar b = Bukkit.createBossBar(title, BarColor.GREEN, BarStyle.SOLID);
+            b.addPlayer(p);
+            return b;
+        });
+        bar.setTitle(title);
+        bar.setProgress(1.0);
+        if (!bar.getPlayers().contains(p)) bar.addPlayer(p);
+    }
+
+    private void logQuarryEvent(String type, String actor, int qty, double amount) {
+        if (eventsFile == null || amount <= 0.0) return;
+        try {
+            if (!getDataFolder().exists()) getDataFolder().mkdirs();
+            String safeActor = String.valueOf(actor).replace("\\", "").replace("\"", "");
+            String line = "{\"ts\":" + System.currentTimeMillis()
+                + ",\"type\":\"" + type + "\""
+                + ",\"actor\":\"" + safeActor + "\""
+                + ",\"qty\":" + qty
+                + ",\"amount\":" + round2(amount) + "}\n";
+            java.nio.file.Files.writeString(
+                eventsFile.toPath(),
+                line,
+                java.nio.charset.StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.APPEND
+            );
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void flushBatches() {
+        for (Map.Entry<UUID, BatchNotice> e : batches.entrySet()) {
+            BatchNotice b = e.getValue();
+            if (b.earned <= 0.0 && b.shippedFlea <= 0 && b.shippedOrders <= 0) continue;
+            Player p = Bukkit.getPlayer(e.getKey());
+            if (p == null || !p.isOnline() || !isQuarryWorld(p.getWorld())) {
+                batches.remove(e.getKey());
+                removeShiftBar(e.getKey());
+                continue;
+            }
+            if (b.earned > 0.0) {
+                logQuarryEvent("quarry_pay", p.getName(), b.shippedFlea + b.shippedOrders, b.earned);
+            }
+            updateShiftBar(p, b.earned, b.shippedFlea, b.shippedOrders);
+            p.playSound(p.getLocation(), Sound.ENTITY_ITEM_PICKUP, 0.25f, 1.4f);
+            b.earned = 0.0;
+            b.shippedFlea = 0;
+            b.shippedOrders = 0;
+        }
+    }
+
+    private double queryShopSellUnit(OfflinePlayer p, ItemStack stack) {
+        if (fleaPlugin != null && fleaGetSellUnit != null) {
+            try {
+                Object res = fleaGetSellUnit.invoke(fleaPlugin, p, stack);
+                if (res instanceof Number n) return n.doubleValue();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (esguiGetSellPrice != null && sellPriceGetPrices != null) {
+            try {
+                Optional<?> opt = (Optional<?>) esguiGetSellPrice.invoke(null, p, stack);
+                if (opt != null && opt.isPresent()) {
+                    Object prices = sellPriceGetPrices.invoke(opt.get());
+                    if (prices instanceof Map<?, ?> map) {
+                        double sum = 0.0;
+                        for (Object v : map.values()) if (v instanceof Number n) sum += n.doubleValue();
+                        if (sum > 0.0 && stack.getAmount() > 0) return sum / stack.getAmount();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1.0;
+    }
+
+    private double queryShopBuyUnit(OfflinePlayer p, ItemStack stack) {
+        if (fleaPlugin != null && fleaGetBuyUnit != null) {
+            try {
+                Object res = fleaGetBuyUnit.invoke(fleaPlugin, p, stack);
+                if (res instanceof Number n) return n.doubleValue();
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1.0;
+    }
+
+    // -------------------- Command --------------------
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        String sub;
+        if (args.length > 0) {
+            sub = args[0].toLowerCase(Locale.ROOT);
+        } else if (sender instanceof Player p && !isQuarryWorld(p.getWorld())) {
+            sub = "enter";
+        } else {
+            sub = "status";
+        }
+        if (sub.equals("reload")) {
+            if (!sender.hasPermission("grandlandquarry.admin")) {
+                sender.sendMessage(color("&cNo permission."));
+                return true;
+            }
+            loadSettings();
+            hookFleaAndShop();
+            sender.sendMessage(color("&aGrandLandQuarry reloaded."));
+            return true;
+        }
+        if (sub.equals("reset")) {
+            if (!sender.hasPermission("grandlandquarry.admin")) {
+                sender.sendMessage(color("&cNo permission."));
+                return true;
+            }
+            OfflinePlayer target = args.length > 1 ? Bukkit.getOfflinePlayer(args[1]) : (sender instanceof Player p ? p : null);
+            if (target == null) {
+                sender.sendMessage(color("&cUsage: /quarry reset <player>"));
+                return true;
+            }
+            dataCfg.set(shiftPath(target.getUniqueId()), null);
+            saveData();
+            sender.sendMessage(color("&aReset daily Quarry shift for &e" + target.getName() + "&a."));
+            return true;
+        }
+        if (sub.equals("enter") || sub.equals("start")) {
+            if (!(sender instanceof Player p)) return true;
+            if (isQuarryWorld(p.getWorld())) {
+                p.sendMessage(color("&8[&aQuarry&8] &7You're already inside the Resource World! Use &e/quarry leave &7to exit."));
+                return true;
+            }
+            String base = shiftPath(p.getUniqueId());
+            String savedDate = dataCfg.getString(base + ".date", "");
+            boolean done = dailyShiftEnabled && todayStr().equals(savedDate) && dataCfg.getBoolean(base + ".completed", false);
+            if (done && !p.hasPermission("grandlandquarry.admin")) {
+                p.sendMessage(color("&8[&aQuarry&8] &eYou've already finished today's Quarry shift! &7Come back tomorrow for a fresh set of State-Issued tools."));
+                return true;
+            }
+            p.performCommand("resource");
+            return true;
+        }
+        if (sub.equals("leave")) {
+            if (!(sender instanceof Player p)) return true;
+            if (!isQuarryWorld(p.getWorld())) {
+                p.sendMessage(color("&7You aren't inside the Resource World."));
+                return true;
+            }
+            sendToExit(p);
+            return true;
+        }
+        if (!(sender instanceof Player p)) {
+            sender.sendMessage("Players only for status.");
+            return true;
+        }
+        String base = shiftPath(p.getUniqueId());
+        String savedDate = dataCfg.getString(base + ".date", "never");
+        boolean done = todayStr().equals(savedDate) && dataCfg.getBoolean(base + ".completed", false);
+        double earned = todayStr().equals(savedDate) ? dataCfg.getDouble(base + ".earned-today", 0.0) : 0.0;
+        int shipped = todayStr().equals(savedDate) ? dataCfg.getInt(base + ".shipped-today", 0) : 0;
+        p.sendMessage(color("&6&lQuarry Shift Status &8(" + todayStr() + ")"));
+        p.sendMessage(color("  &7Status: " + (done ? "&cCompleted today" : "&aAvailable / Active")));
+        p.sendMessage(color("  &7Earned today: &6⛃" + MONEY_FMT.format(earned) + " &8| &7Shipped: &f" + shipped + " items"));
+        if (isQuarryWorld(p.getWorld())) {
+            p.sendMessage(color("  &7Exit: &e/quarry leave"));
+        } else if (!done || p.hasPermission("grandlandquarry.admin")) {
+            p.sendMessage(color("  &7Enter: &e/quarry &8(or &e/reserve&8)"));
+        }
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (args.length == 1) {
+            List<String> out = new ArrayList<>(Arrays.asList("enter", "start", "status", "leave"));
+            if (sender.hasPermission("grandlandquarry.admin")) {
+                out.add("reset");
+                out.add("reload");
+            }
+            return out;
+        }
+        return Collections.emptyList();
+    }
+
+    private static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
+    }
+
+    private static String color(String s) {
+        return ChatColor.translateAlternateColorCodes('&', s);
+    }
+}
