@@ -25,3 +25,8 @@ disable-jobs-cash-keep-xp: true
 
 # Block opening chests/barrels/enderchests/shulkers inside resource_world so tools cannot be stashed
 block-containers: true
+
+# Governor Priority Contract (adjusted via /gov policy quarry_priority <MATERIAL|NONE>)
+priority-material: "NONE"
+priority-bonus-multiplier: 1.20
+oversupply-warning-threshold: 1500

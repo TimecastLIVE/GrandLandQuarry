@@ -113,6 +113,11 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private double stateFleaFallbackSellMult = 2.40;
     private boolean disableJobsCashKeepXp = true;
     private boolean blockContainers = true;
+    private Material priorityMaterial = null;
+    private double priorityBonusMultiplier = 1.20;
+    private int oversupplyWarningThreshold = 1500;
+    private long cachedBriefingAtMs = 0L;
+    private List<String> cachedBriefingLines = Collections.emptyList();
 
     private File dataFile;
     private File eventsFile;
@@ -206,6 +211,11 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         stateFleaFallbackSellMult = Math.max(1.0, getConfig().getDouble("state-flea-fallback-sell-mult", 2.40));
         disableJobsCashKeepXp = getConfig().getBoolean("disable-jobs-cash-keep-xp", true);
         blockContainers = getConfig().getBoolean("block-containers", true);
+        String pMatRaw = getConfig().getString("priority-material", "NONE").trim().toUpperCase(Locale.ROOT);
+        priorityMaterial = (pMatRaw.isEmpty() || pMatRaw.equals("NONE") || pMatRaw.equals("OFF")) ? null : Material.matchMaterial(pMatRaw);
+        priorityBonusMultiplier = Math.max(1.0, Math.min(1.5, getConfig().getDouble("priority-bonus-multiplier", 1.20)));
+        oversupplyWarningThreshold = Math.max(100, getConfig().getInt("oversupply-warning-threshold", 1500));
+        cachedBriefingAtMs = 0L;
     }
 
     private void loadData() {
@@ -464,6 +474,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         p.updateInventory();
         activeWorkers.add(uid);
         p.playSound(p.getLocation(), Sound.ITEM_ARMOR_EQUIP_DIAMOND, 0.8f, 1.1f);
+        sendQuarryBriefing(p);
     }
 
     private void exitQuarryShift(Player p) {
@@ -684,7 +695,8 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             double sellUnit = queryShopSellUnit(p, remaining);
             double buyUnit = queryShopBuyUnit(p, remaining);
             if (sellUnit > 0.0) {
-                paidState = round2(sellUnit * remQty * workerPayMultiplier);
+                double bonusMult = isPriorityMatch(remaining.getType()) ? priorityBonusMultiplier : 1.0;
+                paidState = round2(sellUnit * remQty * workerPayMultiplier * bonusMult);
                 if (paidState > 0.0 && !withdrawFromStateFund("Quarry payroll (" + p.getName() + ")", paidState)) {
                     long now = System.currentTimeMillis();
                     if (now - lastFundWarnMs.getOrDefault(p.getUniqueId(), 0L) >= 10_000L) {
@@ -763,11 +775,16 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         double earnedToday = todayStr().equals(savedDate) ? dataCfg.getDouble(base + ".earned-today", 0.0) : 0.0;
         int shippedToday = todayStr().equals(savedDate) ? dataCfg.getInt(base + ".shipped-today", 0) : 0;
 
+        String prioSuffix = "";
+        if (priorityMaterial != null && priorityBonusMultiplier > 1.001) {
+            int bonusPct = (int) Math.round((priorityBonusMultiplier - 1.0) * 100.0);
+            prioSuffix = " &8| &6★ " + prettyMat(priorityMaterial) + " +" + bonusPct + "%";
+        }
         String title = color("&a&lQuarry Shift &8| &a+⛃" + MONEY_FMT.format(lastEarned)
             + " &8(&e" + lastFlea + " /flea"
             + (lastOrders > 0 ? " &8· &a" + lastOrders + " /orders" : "")
             + "&8) &8| &7Today: &6⛃" + MONEY_FMT.format(earnedToday)
-            + " &8(&f" + shippedToday + " shipped&8)");
+            + " &8(&f" + shippedToday + " shipped&8)" + prioSuffix);
         BossBar bar = shiftBars.computeIfAbsent(uid, k -> {
             BossBar b = Bukkit.createBossBar(title, BarColor.GREEN, BarStyle.SOLID);
             b.addPlayer(p);
@@ -909,6 +926,11 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             p.performCommand("resource");
             return true;
         }
+        if (sub.equals("needed") || sub.equals("briefing") || sub.equals("orders")) {
+            if (!(sender instanceof Player p)) { sender.sendMessage("Players only."); return true; }
+            sendQuarryBriefing(p);
+            return true;
+        }
         if (sub.equals("leave")) {
             if (!(sender instanceof Player p)) return true;
             if (!isQuarryWorld(p.getWorld())) {
@@ -941,7 +963,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
-            List<String> out = new ArrayList<>(Arrays.asList("enter", "start", "status", "leave"));
+            List<String> out = new ArrayList<>(Arrays.asList("enter", "start", "status", "needed", "leave"));
             if (sender.hasPermission("grandlandquarry.admin")) {
                 out.add("reset");
                 out.add("reload");
@@ -949,6 +971,123 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             return out;
         }
         return Collections.emptyList();
+    }
+
+    private boolean isPriorityMatch(Material picked) {
+        if (priorityMaterial == null || picked == null) return false;
+        if (picked == priorityMaterial) return true;
+        return switch (priorityMaterial) {
+            case RAW_IRON -> picked == Material.IRON_ORE || picked == Material.DEEPSLATE_IRON_ORE;
+            case RAW_GOLD -> picked == Material.GOLD_ORE || picked == Material.DEEPSLATE_GOLD_ORE || picked == Material.NETHER_GOLD_ORE;
+            case RAW_COPPER -> picked == Material.COPPER_ORE || picked == Material.DEEPSLATE_COPPER_ORE;
+            case COAL -> picked == Material.COAL_ORE || picked == Material.DEEPSLATE_COAL_ORE;
+            case DIAMOND -> picked == Material.DIAMOND_ORE || picked == Material.DEEPSLATE_DIAMOND_ORE;
+            case REDSTONE -> picked == Material.REDSTONE_ORE || picked == Material.DEEPSLATE_REDSTONE_ORE;
+            case LAPIS_LAZULI -> picked == Material.LAPIS_ORE || picked == Material.DEEPSLATE_LAPIS_ORE;
+            case CLAY_BALL -> picked == Material.CLAY;
+            case QUARTZ -> picked == Material.NETHER_QUARTZ_ORE;
+            default -> false;
+        };
+    }
+
+    private static String prettyMat(Material mat) {
+        if (mat == null) return "None";
+        String[] parts = mat.name().toLowerCase(Locale.ROOT).split("_");
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (part.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+        }
+        return sb.toString();
+    }
+
+    private void sendQuarryBriefing(Player p) {
+        long now = System.currentTimeMillis();
+        if (now - cachedBriefingAtMs > 15_000L) {
+            List<String> lines = new ArrayList<>();
+            lines.add(color("&8━━━━━━ &a&lQuarry Shift Briefing &8━━━━━━"));
+            if (priorityMaterial != null && priorityBonusMultiplier > 1.001) {
+                int bonusPct = (int) Math.round((priorityBonusMultiplier - 1.0) * 100.0);
+                lines.add(color(" &6🏛 Priority Contract: &e" + prettyMat(priorityMaterial) + " &a(+" + bonusPct + "% Quarry Bonus Pay!)"));
+            }
+            File fmDir = new File(getDataFolder().getParentFile(), "GrandLandFleaMarket");
+            File ordersFile = new File(fmDir, "orders.yml");
+            if (ordersFile.exists()) {
+                try {
+                    YamlConfiguration oc = YamlConfiguration.loadConfiguration(ordersFile);
+                    org.bukkit.configuration.ConfigurationSection sec = oc.getConfigurationSection("orders");
+                    Map<String, double[]> agg = new HashMap<>(); // mat -> [remQty, maxPrice]
+                    if (sec != null) {
+                        for (String k : sec.getKeys(false)) {
+                            String status = sec.getString(k + ".status", "ACTIVE");
+                            if (!"ACTIVE".equalsIgnoreCase(status)) continue;
+                            long exp = sec.getLong(k + ".expires-at", 0L);
+                            if (exp > 0L && exp <= now) continue;
+                            int rem = sec.getInt(k + ".amount", 0) - sec.getInt(k + ".delivered", 0);
+                            double price = sec.getDouble(k + ".price", 0.0);
+                            if (rem <= 0 || price <= 0.0) continue;
+                            String mat = sec.getString(k + ".material", "").toUpperCase(Locale.ROOT);
+                            if (mat.isEmpty()) continue;
+                            double[] cur = agg.computeIfAbsent(mat, x -> new double[]{0.0, 0.0});
+                            cur[0] += rem;
+                            if (price > cur[1]) cur[1] = price;
+                        }
+                    }
+                    List<Map.Entry<String, double[]>> topOrders = new ArrayList<>(agg.entrySet());
+                    topOrders.sort((a, b) -> Double.compare(b.getValue()[0] * b.getValue()[1], a.getValue()[0] * a.getValue()[1]));
+                    if (!topOrders.isEmpty()) {
+                        List<String> pills = new ArrayList<>();
+                        for (int i = 0; i < Math.min(4, topOrders.size()); i++) {
+                            Map.Entry<String, double[]> e = topOrders.get(i);
+                            Material m = Material.matchMaterial(e.getKey());
+                            String nm = m != null ? prettyMat(m) : e.getKey();
+                            pills.add("&e" + nm + " &7(×" + ((int) e.getValue()[0]) + " @ &a⛃" + MONEY_FMT.format(e.getValue()[1]) + "&7)");
+                        }
+                        lines.add(color(" &c🔥 Top /orders (0% tax): " + String.join("&8, ", pills)));
+                    }
+                } catch (Throwable ignored) {}
+            }
+            File listingsFile = new File(fmDir, "listings.yml");
+            if (listingsFile.exists()) {
+                try {
+                    YamlConfiguration lc = YamlConfiguration.loadConfiguration(listingsFile);
+                    org.bukkit.configuration.ConfigurationSection sec = lc.getConfigurationSection("listings");
+                    Map<String, Integer> counts = new HashMap<>();
+                    if (sec != null) {
+                        for (String k : sec.getKeys(false)) {
+                            String seller = sec.getString(k + ".seller", "");
+                            if (!"00000000-0000-0000-0000-000000000000".equals(seller)) continue;
+                            String rawId = sec.getString(k + ".item.id", "");
+                            String mat = rawId.replace("minecraft:", "").toUpperCase(Locale.ROOT);
+                            int cnt = Math.max(1, sec.getInt(k + ".item.count", 1));
+                            if (!mat.isEmpty()) counts.merge(mat, cnt, Integer::sum);
+                        }
+                    }
+                    List<Map.Entry<String, Integer>> over = new ArrayList<>();
+                    for (Map.Entry<String, Integer> e : counts.entrySet()) {
+                        if (e.getValue() >= oversupplyWarningThreshold) over.add(e);
+                    }
+                    over.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+                    if (!over.isEmpty()) {
+                        List<String> pills = new ArrayList<>();
+                        for (int i = 0; i < Math.min(3, over.size()); i++) {
+                            Map.Entry<String, Integer> e = over.get(i);
+                            Material m = Material.matchMaterial(e.getKey());
+                            String nm = m != null ? prettyMat(m) : e.getKey();
+                            pills.add("&f" + nm + " &7(" + String.format(Locale.US, "%,d", e.getValue()) + ")");
+                        }
+                        lines.add(color(" &e⚠ Flooded on [GLPR]: " + String.join("&8, ", pills)));
+                    }
+                } catch (Throwable ignored) {}
+            }
+            lines.add(color(" &8Check anytime with &e/quarry needed &8| Full demand: &bgrandland.net"));
+            cachedBriefingLines = lines;
+            cachedBriefingAtMs = now;
+        }
+        for (String line : cachedBriefingLines) {
+            p.sendMessage(line);
+        }
     }
 
     private static double round2(double v) {
