@@ -462,6 +462,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             } else {
                 if (beefAmount > 0) kit.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
                 if (torchAmount > 0) kit.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
+                if (scaffoldingAmount > 0) kit.add(makeKitSupply(Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding"));
             }
             p.sendMessage(color("&8[&aQuarry&8] &aResumed today's Quarry shift! &7Your real gear is safely stored & restored on exit."));
         } else {
@@ -502,6 +503,24 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         p.removePotionEffect(PotionEffectType.FIRE_RESISTANCE);
         p.sendMessage(color("&8[&aQuarry&8] &aClocked out! &7Your original inventory and gear have been restored."));
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.0f);
+    }
+
+    private Location ensureSafeNetherSpawn(World nw) {
+        Location spawn = nw.getSpawnLocation();
+        int sx = spawn.getBlockX();
+        int sy = Math.max(10, Math.min(120, spawn.getBlockY()));
+        int sz = spawn.getBlockZ();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                org.bukkit.block.Block floor = nw.getBlockAt(sx + dx, sy - 1, sz + dz);
+                if (!floor.getType().isSolid()) floor.setType(Material.COBBLESTONE, false);
+                for (int dy = 0; dy <= 2; dy++) {
+                    org.bukkit.block.Block air = nw.getBlockAt(sx + dx, sy + dy, sz + dz);
+                    if (!air.getType().isAir()) air.setType(Material.AIR, false);
+                }
+            }
+        }
+        return new Location(nw, sx + 0.5, sy, sz + 0.5, spawn.getYaw(), spawn.getPitch());
     }
 
     private void sendToExit(Player p) {
@@ -960,7 +979,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             if (activeSite.equals("NETHER")) {
                 World nw = Bukkit.getWorld(netherWorldName);
                 if (nw != null) {
-                    p.teleport(nw.getSpawnLocation());
+                    p.teleport(ensureSafeNetherSpawn(nw));
                     return true;
                 }
             }
