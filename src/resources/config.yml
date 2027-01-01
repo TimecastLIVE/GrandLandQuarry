@@ -8,14 +8,21 @@ exit-world: "world"
 # 1 shift per calendar day (server local time)
 daily-shift-enabled: true
 
-# Loaned State-Issued Diamond tool kit (NO Unbreaking / Mending so durability caps shift size)
-tool-efficiency-level: 3
+# Loaned State-Issued tool kit (un-enchanted Iron sets, NO Unbreaking / Mending so durability caps shift size)
+tool-tier: "IRON"
+tool-efficiency-level: 0
+pickaxe-count: 5
+shovel-count: 2
+axe-count: 2
+hoe-count: 1
+sword-count: 1
+shears-count: 1
 beef-amount: 16
 torch-amount: 256
 scaffolding-amount: 64
 
 # Worker payout multiplier relative to /vendor base Sell price
-worker-pay-multiplier: 1.0
+worker-pay-multiplier: 0.85
 
 # Price to list items onto /flea under the permanent "State" seller
 # 0.60 = 60% of /vendor Buy (always 40% cheaper than /vendor!)
@@ -23,8 +30,8 @@ state-flea-buy-ratio: 0.60
 # Fallback if /vendor Buy is disabled (-1): sellUnit * 4.0 * 0.60 = 2.4x sellUnit
 state-flea-fallback-sell-mult: 2.40
 
-# Keep Jobs XP enabled inside resource_world while setting Jobs cash payout to 0 (no double-dipping)
-disable-jobs-cash-keep-xp: true
+# Keep Jobs cash & XP enabled inside resource_world (set true to zero Jobs cash)
+disable-jobs-cash-keep-xp: false
 
 # Block opening chests/barrels/enderchests/shulkers inside resource_world so tools cannot be stashed
 block-containers: true

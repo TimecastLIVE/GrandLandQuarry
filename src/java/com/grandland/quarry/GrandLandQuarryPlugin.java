@@ -118,7 +118,14 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private String activeSite = "OVERWORLD";
     private String exitWorldName = "world";
     private boolean dailyShiftEnabled = true;
-    private int toolEfficiencyLevel = 3;
+    private String toolTier = "IRON";
+    private int toolEfficiencyLevel = 0;
+    private int pickaxeCount = 5;
+    private int shovelCount = 2;
+    private int axeCount = 2;
+    private int hoeCount = 1;
+    private int swordCount = 1;
+    private int shearsCount = 1;
     private int beefAmount = 16;
     private int torchAmount = 256;
     private int scaffoldingAmount = 64;
@@ -219,7 +226,17 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         activeSite = getConfig().getString("active-site", "OVERWORLD").trim().toUpperCase(Locale.ROOT);
         exitWorldName = getConfig().getString("exit-world", "world");
         dailyShiftEnabled = getConfig().getBoolean("daily-shift-enabled", true);
-        toolEfficiencyLevel = Math.max(0, Math.min(5, getConfig().getInt("tool-efficiency-level", 3)));
+        toolTier = getConfig().getString("tool-tier", "IRON").trim().toUpperCase(Locale.ROOT);
+        if (!toolTier.equals("DIAMOND") && !toolTier.equals("IRON")) {
+            toolTier = "IRON";
+        }
+        toolEfficiencyLevel = Math.max(0, Math.min(5, getConfig().getInt("tool-efficiency-level", 0)));
+        pickaxeCount = Math.max(0, Math.min(12, getConfig().getInt("pickaxe-count", 5)));
+        shovelCount = Math.max(0, Math.min(6, getConfig().getInt("shovel-count", 2)));
+        axeCount = Math.max(0, Math.min(6, getConfig().getInt("axe-count", 2)));
+        hoeCount = Math.max(0, Math.min(4, getConfig().getInt("hoe-count", 1)));
+        swordCount = Math.max(0, Math.min(4, getConfig().getInt("sword-count", 1)));
+        shearsCount = Math.max(0, Math.min(4, getConfig().getInt("shears-count", 1)));
         beefAmount = Math.max(0, Math.min(64, getConfig().getInt("beef-amount", 16)));
         torchAmount = Math.max(0, Math.min(512, getConfig().getInt("torch-amount", 256)));
         scaffoldingAmount = Math.max(0, Math.min(64, getConfig().getInt("scaffolding-amount", 64)));
@@ -401,17 +418,47 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
     }
 
+    private Material tieredTool(String kind) {
+        boolean diamond = "DIAMOND".equalsIgnoreCase(toolTier);
+        return switch (kind) {
+            case "PICKAXE" -> diamond ? Material.DIAMOND_PICKAXE : Material.IRON_PICKAXE;
+            case "SHOVEL" -> diamond ? Material.DIAMOND_SHOVEL : Material.IRON_SHOVEL;
+            case "AXE" -> diamond ? Material.DIAMOND_AXE : Material.IRON_AXE;
+            case "HOE" -> diamond ? Material.DIAMOND_HOE : Material.IRON_HOE;
+            case "SWORD" -> diamond ? Material.DIAMOND_SWORD : Material.IRON_SWORD;
+            default -> Material.SHEARS;
+        };
+    }
+
     private List<ItemStack> buildFreshKit() {
         List<ItemStack> list = new ArrayList<>();
-        list.add(makeKitItem(Material.DIAMOND_PICKAXE, "&bState-Issued Quarry Pickaxe", true));
-        list.add(makeKitItem(Material.DIAMOND_SHOVEL, "&bState-Issued Quarry Shovel", true));
-        list.add(makeKitItem(Material.DIAMOND_AXE, "&bState-Issued Quarry Axe", true));
-        list.add(makeKitItem(Material.DIAMOND_HOE, "&bState-Issued Quarry Hoe", true));
-        list.add(makeKitItem(Material.DIAMOND_SWORD, "&bState-Issued Quarry Sword", false));
-        list.add(makeKitItem(Material.SHEARS, "&bState-Issued Quarry Shears", false));
+        Material pickMat = tieredTool("PICKAXE");
+        Material shovelMat = tieredTool("SHOVEL");
+        Material axeMat = tieredTool("AXE");
+        Material hoeMat = tieredTool("HOE");
+        Material swordMat = tieredTool("SWORD");
+
+        // Hotbar (first 9 slots): 1 of each tool + rations + 1 stack torches + scaffolding
+        if (pickaxeCount > 0) list.add(makeKitItem(pickMat, "&bState-Issued Quarry Pickaxe", true));
+        if (shovelCount > 0) list.add(makeKitItem(shovelMat, "&bState-Issued Quarry Shovel", true));
+        if (axeCount > 0) list.add(makeKitItem(axeMat, "&bState-Issued Quarry Axe", true));
+        if (hoeCount > 0) list.add(makeKitItem(hoeMat, "&bState-Issued Quarry Hoe", true));
+        if (swordCount > 0) list.add(makeKitItem(swordMat, "&bState-Issued Quarry Sword", false));
+        if (shearsCount > 0) list.add(makeKitItem(Material.SHEARS, "&bState-Issued Quarry Shears", false));
         if (beefAmount > 0) addKitSupplyStacks(list, Material.COOKED_BEEF, beefAmount, "&6Quarry Rations");
-        if (torchAmount > 0) addKitSupplyStacks(list, Material.TORCH, torchAmount, "&eQuarry Torches");
+        int hotbarTorches = Math.min(64, torchAmount);
+        if (hotbarTorches > 0) list.add(makeKitSupply(Material.TORCH, hotbarTorches, "&eQuarry Torches"));
         if (scaffoldingAmount > 0) addKitSupplyStacks(list, Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding");
+
+        // Main inventory spares (slots 9-35): auto-swapped into hotbar by GrandLandRefill
+        for (int i = 1; i < pickaxeCount; i++) list.add(makeKitItem(pickMat, "&bState-Issued Quarry Pickaxe", true));
+        for (int i = 1; i < shovelCount; i++) list.add(makeKitItem(shovelMat, "&bState-Issued Quarry Shovel", true));
+        for (int i = 1; i < axeCount; i++) list.add(makeKitItem(axeMat, "&bState-Issued Quarry Axe", true));
+        for (int i = 1; i < hoeCount; i++) list.add(makeKitItem(hoeMat, "&bState-Issued Quarry Hoe", true));
+        for (int i = 1; i < swordCount; i++) list.add(makeKitItem(swordMat, "&bState-Issued Quarry Sword", false));
+        for (int i = 1; i < shearsCount; i++) list.add(makeKitItem(Material.SHEARS, "&bState-Issued Quarry Shears", false));
+        int extraTorches = Math.max(0, torchAmount - hotbarTorches);
+        if (extraTorches > 0) addKitSupplyStacks(list, Material.TORCH, extraTorches, "&eQuarry Torches");
         return list;
     }
 
@@ -424,7 +471,12 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     }
 
     private boolean isToolMaterial(Material m) {
-        return m == Material.DIAMOND_PICKAXE
+        return m == Material.IRON_PICKAXE
+            || m == Material.IRON_SHOVEL
+            || m == Material.IRON_AXE
+            || m == Material.IRON_HOE
+            || m == Material.IRON_SWORD
+            || m == Material.DIAMOND_PICKAXE
             || m == Material.DIAMOND_SHOVEL
             || m == Material.DIAMOND_AXE
             || m == Material.DIAMOND_HOE
