@@ -673,6 +673,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         if (event.getBlock().getType() == Material.SCAFFOLDING) {
             event.setDropItems(false);
             event.setExpToDrop(0);
+            refundKitScaffolding(p, 1);
             return;
         }
         ItemStack hand = p.getInventory().getItemInMainHand();
@@ -697,11 +698,37 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         event.setAmount(0.0);
     }
 
+    private void refundKitScaffolding(Player p, int amt) {
+        if (p == null || !p.isOnline() || amt <= 0 || scaffoldingAmount <= 0) return;
+        int current = 0;
+        for (ItemStack it : p.getInventory().getContents()) {
+            if (it != null && it.getType() == Material.SCAFFOLDING) current += it.getAmount();
+        }
+        int toGive = Math.min(amt, Math.max(0, scaffoldingAmount - current));
+        if (toGive > 0) {
+            p.getInventory().addItem(makeKitSupply(Material.SCAFFOLDING, toGive, "&eState-Issued Scaffolding"));
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onItemSpawn(ItemSpawnEvent event) {
         if (!isQuarryWorld(event.getLocation().getWorld())) return;
         if (event.getEntity().getItemStack().getType() == Material.SCAFFOLDING) {
             event.setCancelled(true);
+            int amt = event.getEntity().getItemStack().getAmount();
+            Location loc = event.getLocation();
+            Player nearest = null;
+            double bestDistSq = 16.0 * 16.0;
+            for (UUID uid : activeWorkers) {
+                Player cand = Bukkit.getPlayer(uid);
+                if (cand == null || !cand.isOnline() || !cand.getWorld().equals(loc.getWorld())) continue;
+                double d2 = cand.getLocation().distanceSquared(loc);
+                if (d2 <= bestDistSq) {
+                    bestDistSq = d2;
+                    nearest = cand;
+                }
+            }
+            if (nearest != null) refundKitScaffolding(nearest, amt);
         }
     }
 
