@@ -120,7 +120,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private boolean dailyShiftEnabled = true;
     private int toolEfficiencyLevel = 3;
     private int beefAmount = 16;
-    private int torchAmount = 64;
+    private int torchAmount = 256;
     private int scaffoldingAmount = 64;
     private double workerPayMultiplier = 1.0;
     private double stateFleaBuyRatio = 0.60;
@@ -221,7 +221,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         dailyShiftEnabled = getConfig().getBoolean("daily-shift-enabled", true);
         toolEfficiencyLevel = Math.max(0, Math.min(5, getConfig().getInt("tool-efficiency-level", 3)));
         beefAmount = Math.max(0, Math.min(64, getConfig().getInt("beef-amount", 16)));
-        torchAmount = Math.max(0, Math.min(64, getConfig().getInt("torch-amount", 64)));
+        torchAmount = Math.max(0, Math.min(512, getConfig().getInt("torch-amount", 256)));
         scaffoldingAmount = Math.max(0, Math.min(64, getConfig().getInt("scaffolding-amount", 64)));
         workerPayMultiplier = Math.max(0.0, getConfig().getDouble("worker-pay-multiplier", 1.0));
         stateFleaBuyRatio = Math.max(0.1, Math.min(1.0, getConfig().getDouble("state-flea-buy-ratio", 0.60)));
@@ -391,6 +391,16 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         return meta != null && meta.getPersistentDataContainer().has(droppedKey, PersistentDataType.BYTE);
     }
 
+    private void addKitSupplyStacks(List<ItemStack> list, Material mat, int totalAmount, String displayName) {
+        int remaining = Math.max(0, totalAmount);
+        int maxStack = Math.max(1, mat.getMaxStackSize());
+        while (remaining > 0) {
+            int chunk = Math.min(maxStack, remaining);
+            list.add(makeKitSupply(mat, chunk, displayName));
+            remaining -= chunk;
+        }
+    }
+
     private List<ItemStack> buildFreshKit() {
         List<ItemStack> list = new ArrayList<>();
         list.add(makeKitItem(Material.DIAMOND_PICKAXE, "&bState-Issued Quarry Pickaxe", true));
@@ -399,9 +409,9 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         list.add(makeKitItem(Material.DIAMOND_HOE, "&bState-Issued Quarry Hoe", true));
         list.add(makeKitItem(Material.DIAMOND_SWORD, "&bState-Issued Quarry Sword", false));
         list.add(makeKitItem(Material.SHEARS, "&bState-Issued Quarry Shears", false));
-        if (beefAmount > 0) list.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
-        if (torchAmount > 0) list.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
-        if (scaffoldingAmount > 0) list.add(makeKitSupply(Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding"));
+        if (beefAmount > 0) addKitSupplyStacks(list, Material.COOKED_BEEF, beefAmount, "&6Quarry Rations");
+        if (torchAmount > 0) addKitSupplyStacks(list, Material.TORCH, torchAmount, "&eQuarry Torches");
+        if (scaffoldingAmount > 0) addKitSupplyStacks(list, Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding");
         return list;
     }
 
@@ -486,9 +496,9 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
                     if (o instanceof ItemStack is && is.getType() != Material.AIR) kit.add(is.clone());
                 }
             } else {
-                if (beefAmount > 0) kit.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
-                if (torchAmount > 0) kit.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
-                if (scaffoldingAmount > 0) kit.add(makeKitSupply(Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding"));
+                if (beefAmount > 0) addKitSupplyStacks(kit, Material.COOKED_BEEF, beefAmount, "&6Quarry Rations");
+                if (torchAmount > 0) addKitSupplyStacks(kit, Material.TORCH, torchAmount, "&eQuarry Torches");
+                if (scaffoldingAmount > 0) addKitSupplyStacks(kit, Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding");
                 dataCfg.set(base + ".supplies-issued", true);
                 saveData();
             }
@@ -779,8 +789,10 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             if (it != null && it.getType() == Material.TORCH) current += it.getAmount();
         }
         int toGive = Math.min(amt, Math.max(0, torchAmount - current));
-        if (toGive > 0) {
-            p.getInventory().addItem(makeKitSupply(Material.TORCH, toGive, "&eQuarry Torches"));
+        while (toGive > 0) {
+            int chunk = Math.min(64, toGive);
+            p.getInventory().addItem(makeKitSupply(Material.TORCH, chunk, "&eQuarry Torches"));
+            toGive -= chunk;
         }
     }
 
