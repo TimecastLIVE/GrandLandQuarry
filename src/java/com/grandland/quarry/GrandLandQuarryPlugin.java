@@ -30,6 +30,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
@@ -75,6 +76,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
     private static final DecimalFormat MONEY_FMT = new DecimalFormat("0.00", DecimalFormatSymbols.getInstance(Locale.US));
+    private static final long EXIT_INVULNERABLE_MS = 3_000L;
+    private final Map<UUID, Long> exitProtectionUntil = new ConcurrentHashMap<>();
 
     private static final Set<String> BLOCKED_COMMANDS = Set.of(
         "flea", "fleamarket", "fm", "ah", "auction", "orders", "order",
@@ -500,9 +503,17 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
         saveRemainingShiftTools(p);
         restoreSnapshot(p);
+        grantExitProtection(p);
         p.removePotionEffect(PotionEffectType.FIRE_RESISTANCE);
         p.sendMessage(color("&8[&aQuarry&8] &aClocked out! &7Your original inventory and gear have been restored."));
         p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.0f);
+    }
+
+    private void grantExitProtection(Player p) {
+        p.setFireTicks(0);
+        p.setFallDistance(0f);
+        p.setNoDamageTicks(Math.max(p.getNoDamageTicks(), 60));
+        exitProtectionUntil.put(p.getUniqueId(), System.currentTimeMillis() + EXIT_INVULNERABLE_MS);
     }
 
     private Location ensureSafeNetherSpawn(World nw) {
@@ -528,7 +539,11 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         if (exit == null && !Bukkit.getWorlds().isEmpty()) exit = Bukkit.getWorlds().get(0);
         if (exit != null) {
             Location spawn = exit.getSpawnLocation();
-            Bukkit.getScheduler().runTask(this, () -> p.teleport(spawn));
+            grantExitProtection(p);
+            Bukkit.getScheduler().runTask(this, () -> {
+                p.teleport(spawn);
+                grantExitProtection(p);
+            });
         }
     }
 
@@ -561,10 +576,25 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
     }
 
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onExitGraceDamage(EntityDamageEvent event) {
+        if (!(event.getEntity() instanceof Player p)) return;
+        Long until = exitProtectionUntil.get(p.getUniqueId());
+        if (until == null) return;
+        if (System.currentTimeMillis() < until) {
+            event.setCancelled(true);
+            p.setFireTicks(0);
+            p.setFallDistance(0f);
+        } else {
+            exitProtectionUntil.remove(p.getUniqueId());
+        }
+    }
+
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player p = event.getPlayer();
         batches.remove(p.getUniqueId());
+        exitProtectionUntil.remove(p.getUniqueId());
         removeShiftBar(p.getUniqueId());
         if (hasSnapshot(p.getUniqueId())) {
             saveRemainingShiftTools(p);
