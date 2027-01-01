@@ -80,9 +80,14 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private final Map<UUID, Long> exitProtectionUntil = new ConcurrentHashMap<>();
 
     private static final Set<String> BLOCKED_COMMANDS = Set.of(
-        "flea", "fleamarket", "fm", "ah", "auction", "orders", "order",
-        "trade", "accepttrade", "company", "corp", "co", "companies",
-        "extract", "extraction", "ex", "raid", "raids",
+        "flea", "fleamarket", "fm", "fmarket", "ah", "auction",
+        "orders", "order", "buyorders", "buyorder",
+        "trade", "ptrade", "safetrade", "deal", "accepttrade",
+        "company", "corp", "co", "companies",
+        "extract", "extraction", "ex", "raid", "raids", "miningworld",
+        "party", "p", "tpyes", "tpaccept",
+        "xpbottle", "bottlexp", "xpb",
+        "bank", "gbank", "vaultbank",
         "pshop", "playershop", "shop", "vendor", "sell", "sellall", "sellhand", "sellgui",
         "ec", "enderchest", "ender", "pv", "backpack", "mail", "kit", "kits",
         "give", "trash", "disposal", "craft", "workbench", "wb", "anvil",
@@ -90,7 +95,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     );
     private static final Set<String> BLOCKED_CMI_SUBCOMMANDS = Set.of(
         "ec", "ender", "enderchest", "kit", "kits", "mail", "trash",
-        "workbench", "wb", "craft", "anvil", "trade"
+        "workbench", "wb", "craft", "anvil", "trade", "tpyes", "tpaccept"
     );
     private static final Set<InventoryType> BLOCKED_CONTAINERS = EnumSet.of(
         InventoryType.CHEST,
@@ -417,16 +422,28 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             || m == Material.SHEARS;
     }
 
+    private boolean isSupplyMaterial(Material m) {
+        return m == Material.COOKED_BEEF
+            || m == Material.TORCH
+            || m == Material.SCAFFOLDING;
+    }
+
     private void saveRemainingShiftTools(Player p) {
         String base = shiftPath(p.getUniqueId());
         List<ItemStack> tools = new ArrayList<>();
+        List<ItemStack> supplies = new ArrayList<>();
         for (ItemStack is : p.getInventory().getStorageContents()) {
-            if (isKitItem(is) && isToolMaterial(is.getType())) {
+            if (!isKitItem(is)) continue;
+            if (isToolMaterial(is.getType())) {
                 tools.add(is.clone());
+            } else if (isSupplyMaterial(is.getType())) {
+                supplies.add(is.clone());
             }
         }
         dataCfg.set(base + ".date", todayStr());
         dataCfg.set(base + ".tools", tools);
+        dataCfg.set(base + ".supplies", supplies);
+        dataCfg.set(base + ".supplies-issued", true);
         dataCfg.set(base + ".completed", tools.isEmpty());
         saveData();
     }
@@ -453,25 +470,34 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             return;
         }
 
-        // Issue fresh kit on a new day, or resume remaining tools if player left early today
+        // Issue fresh kit on a new day, or resume remaining tools & remaining supplies if player left early today
         List<ItemStack> kit;
         if (today.equals(savedDate) && dataCfg.isList(base + ".tools")) {
             kit = new ArrayList<>();
             for (Object o : dataCfg.getList(base + ".tools", Collections.emptyList())) {
                 if (o instanceof ItemStack is && is.getType() != Material.AIR) kit.add(is.clone());
             }
-            if (kit.isEmpty()) {
+            if (kit.isEmpty() && !dataCfg.getBoolean(base + ".completed", false) && !dataCfg.getBoolean(base + ".supplies-issued", false)) {
                 kit = buildFreshKit();
+                dataCfg.set(base + ".supplies-issued", true);
+                saveData();
+            } else if (dataCfg.getBoolean(base + ".supplies-issued", false)) {
+                for (Object o : dataCfg.getList(base + ".supplies", Collections.emptyList())) {
+                    if (o instanceof ItemStack is && is.getType() != Material.AIR) kit.add(is.clone());
+                }
             } else {
                 if (beefAmount > 0) kit.add(makeKitSupply(Material.COOKED_BEEF, beefAmount, "&6Quarry Rations"));
                 if (torchAmount > 0) kit.add(makeKitSupply(Material.TORCH, torchAmount, "&eQuarry Torches"));
                 if (scaffoldingAmount > 0) kit.add(makeKitSupply(Material.SCAFFOLDING, scaffoldingAmount, "&eState-Issued Scaffolding"));
+                dataCfg.set(base + ".supplies-issued", true);
+                saveData();
             }
             p.sendMessage(color("&8[&aQuarry&8] &aResumed today's Quarry shift! &7Your real gear is safely stored & restored on exit."));
         } else {
             kit = buildFreshKit();
             dataCfg.set(base + ".date", today);
             dataCfg.set(base + ".completed", false);
+            dataCfg.set(base + ".supplies-issued", true);
             dataCfg.set(base + ".earned-today", 0.0);
             dataCfg.set(base + ".shipped-today", 0);
             saveData();
@@ -706,6 +732,12 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             refundKitScaffolding(p, 1);
             return;
         }
+        if (event.getBlock().getType() == Material.TORCH || event.getBlock().getType() == Material.WALL_TORCH) {
+            event.setDropItems(false);
+            event.setExpToDrop(0);
+            refundKitTorch(p, 1);
+            return;
+        }
         ItemStack hand = p.getInventory().getItemInMainHand();
         if (!isKitItem(hand) || hand.getType() == Material.COOKED_BEEF || hand.getType() == Material.TORCH || hand.getType() == Material.SCAFFOLDING) {
             event.setCancelled(true);
@@ -740,10 +772,23 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
     }
 
+    private void refundKitTorch(Player p, int amt) {
+        if (p == null || !p.isOnline() || amt <= 0 || torchAmount <= 0) return;
+        int current = 0;
+        for (ItemStack it : p.getInventory().getContents()) {
+            if (it != null && it.getType() == Material.TORCH) current += it.getAmount();
+        }
+        int toGive = Math.min(amt, Math.max(0, torchAmount - current));
+        if (toGive > 0) {
+            p.getInventory().addItem(makeKitSupply(Material.TORCH, toGive, "&eQuarry Torches"));
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onItemSpawn(ItemSpawnEvent event) {
         if (!isQuarryWorld(event.getLocation().getWorld())) return;
-        if (event.getEntity().getItemStack().getType() == Material.SCAFFOLDING) {
+        Material spawnedMat = event.getEntity().getItemStack().getType();
+        if (spawnedMat == Material.SCAFFOLDING || spawnedMat == Material.TORCH) {
             event.setCancelled(true);
             int amt = event.getEntity().getItemStack().getAmount();
             Location loc = event.getLocation();
@@ -758,7 +803,10 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
                     nearest = cand;
                 }
             }
-            if (nearest != null) refundKitScaffolding(nearest, amt);
+            if (nearest != null) {
+                if (spawnedMat == Material.SCAFFOLDING) refundKitScaffolding(nearest, amt);
+                else refundKitTorch(nearest, amt);
+            }
         }
     }
 
@@ -771,7 +819,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         Item itemEntity = event.getItem();
         ItemStack stack = itemEntity.getItemStack();
         if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) return;
-        if (stack.getType() == Material.SCAFFOLDING) {
+        if (stack.getType() == Material.SCAFFOLDING || stack.getType() == Material.TORCH) {
             event.setCancelled(true);
             itemEntity.remove();
             return;
@@ -1022,6 +1070,10 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         }
         if (sub.equals("enter") || sub.equals("start")) {
             if (!(sender instanceof Player p)) return true;
+            if (p.getWorld().getName().toLowerCase(Locale.ROOT).startsWith("mining_world")) {
+                p.sendMessage(color("&8[&aQuarry&8] &cYou cannot start a Quarry shift while inside an Extraction Raid!"));
+                return true;
+            }
             if (isQuarryWorld(p.getWorld())) {
                 p.sendMessage(color("&8[&aQuarry&8] &7You're already inside the Resource World! Use &e/quarry leave &7to exit."));
                 return true;
