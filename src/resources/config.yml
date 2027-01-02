@@ -7,6 +7,8 @@ exit-world: "world"
 
 # 1 shift per calendar day (server local time)
 daily-shift-enabled: true
+# Dying during a Quarry shift ends today's shift (restoring your real gear at exit-world spawn)
+end-shift-on-death: true
 
 # Loaned State-Issued tool kit (un-enchanted Iron sets, NO Unbreaking / Mending so durability caps shift size)
 tool-tier: "IRON"

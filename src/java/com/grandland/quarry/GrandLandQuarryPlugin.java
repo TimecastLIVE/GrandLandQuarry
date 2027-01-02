@@ -14,6 +14,9 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.Sound;
 import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Container;
 import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
 import org.bukkit.boss.BossBar;
@@ -24,29 +27,43 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.ArmorStand;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
+import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.hanging.HangingBreakEvent;
+import org.bukkit.event.inventory.CraftItemEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerInteractAtEntityEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerItemBreakEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.event.vehicle.VehicleDamageEvent;
+import org.bukkit.event.vehicle.VehicleDestroyEvent;
 import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.loot.Lootable;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.persistence.PersistentDataType;
@@ -118,6 +135,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private String activeSite = "OVERWORLD";
     private String exitWorldName = "world";
     private boolean dailyShiftEnabled = true;
+    private boolean endShiftOnDeath = true;
     private String toolTier = "IRON";
     private int toolEfficiencyLevel = 0;
     private int pickaxeCount = 5;
@@ -166,8 +184,10 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     private final Map<UUID, BatchNotice> batches = new ConcurrentHashMap<>();
     private final Map<UUID, BossBar> shiftBars = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastToolWarnMs = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastContainerWarnMs = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastFundWarnMs = new ConcurrentHashMap<>();
     private final Set<UUID> activeWorkers = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> diedInQuarry = ConcurrentHashMap.newKeySet();
 
     @Override
     public void onEnable() {
@@ -226,6 +246,7 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         activeSite = getConfig().getString("active-site", "OVERWORLD").trim().toUpperCase(Locale.ROOT);
         exitWorldName = getConfig().getString("exit-world", "world");
         dailyShiftEnabled = getConfig().getBoolean("daily-shift-enabled", true);
+        endShiftOnDeath = getConfig().getBoolean("end-shift-on-death", true);
         toolTier = getConfig().getString("tool-tier", "IRON").trim().toUpperCase(Locale.ROOT);
         if (!toolTier.equals("DIAMOND") && !toolTier.equals("IRON")) {
             toolTier = "IRON";
@@ -520,7 +541,8 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         String savedDate = dataCfg.getString(base + ".date", "");
         boolean completedToday = dailyShiftEnabled && today.equals(savedDate) && dataCfg.getBoolean(base + ".completed", false);
 
-        if (completedToday && !p.hasPermission("grandlandquarry.admin")) {
+        boolean isCreativeAdmin = p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE;
+        if (completedToday && !isCreativeAdmin) {
             p.sendMessage(color("&8[&aQuarry&8] &eYou've already finished today's Quarry shift! &7Come back tomorrow for a fresh set of State-Issued tools."));
             sendToExit(p);
             return;
@@ -585,16 +607,25 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     }
 
     private void exitQuarryShift(Player p) {
-        if (!hasSnapshot(p.getUniqueId())) {
-            activeWorkers.remove(p.getUniqueId());
+        UUID uid = p.getUniqueId();
+        boolean endedByDeath = diedInQuarry.remove(uid) && endShiftOnDeath;
+        if (!hasSnapshot(uid)) {
+            activeWorkers.remove(uid);
             return;
         }
-        saveRemainingShiftTools(p);
+        if (!endedByDeath) {
+            saveRemainingShiftTools(p);
+        }
         restoreSnapshot(p);
         grantExitProtection(p);
         p.removePotionEffect(PotionEffectType.FIRE_RESISTANCE);
-        p.sendMessage(color("&8[&aQuarry&8] &aClocked out! &7Your original inventory and gear have been restored."));
-        p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.0f);
+        if (endedByDeath) {
+            p.sendMessage(color("&8[&cState Quarry&8] &cYou died on the job — today's State Quarry shift has ended! &7Your personal gear has been safely restored."));
+            p.playSound(p.getLocation(), Sound.BLOCK_ANVIL_LAND, 0.45f, 0.9f);
+        } else {
+            p.sendMessage(color("&8[&aQuarry&8] &aClocked out! &7Your original inventory and gear have been restored."));
+            p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.0f);
+        }
     }
 
     private void grantExitProtection(Player p) {
@@ -653,12 +684,24 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
+        UUID uid = p.getUniqueId();
+        diedInQuarry.remove(uid);
         if (isQuarryWorld(p.getWorld())) {
-            activeWorkers.add(p.getUniqueId());
-            if (!hasSnapshot(p.getUniqueId())) {
+            String base = shiftPath(uid);
+            boolean completedToday = dailyShiftEnabled
+                && todayStr().equals(dataCfg.getString(base + ".date", ""))
+                && dataCfg.getBoolean(base + ".completed", false)
+                && !(p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE);
+            if (completedToday) {
+                if (hasSnapshot(uid)) restoreSnapshot(p);
+                sendToExit(p);
+                return;
+            }
+            activeWorkers.add(uid);
+            if (!hasSnapshot(uid)) {
                 enterQuarryShift(p);
             }
-        } else if (hasSnapshot(p.getUniqueId())) {
+        } else if (hasSnapshot(uid)) {
             restoreSnapshot(p);
             p.sendMessage(color("&8[&aQuarry&8] &aYour stored inventory was safely restored."));
         }
@@ -681,11 +724,15 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player p = event.getPlayer();
-        batches.remove(p.getUniqueId());
-        exitProtectionUntil.remove(p.getUniqueId());
-        removeShiftBar(p.getUniqueId());
-        if (hasSnapshot(p.getUniqueId())) {
-            saveRemainingShiftTools(p);
+        UUID uid = p.getUniqueId();
+        batches.remove(uid);
+        exitProtectionUntil.remove(uid);
+        removeShiftBar(uid);
+        boolean endedByDeath = diedInQuarry.remove(uid) && endShiftOnDeath;
+        if (hasSnapshot(uid)) {
+            if (!endedByDeath) {
+                saveRemainingShiftTools(p);
+            }
             restoreSnapshot(p);
         }
     }
@@ -694,21 +741,55 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
     public void onPlayerDeath(PlayerDeathEvent event) {
         Player p = event.getEntity();
         if (!isQuarryWorld(p.getWorld())) return;
-        event.getDrops().removeIf(this::isKitItem);
-        event.setKeepInventory(true);
         event.getDrops().clear();
+        event.setKeepInventory(true);
+        event.setDroppedExp(0);
+        event.setKeepLevel(true);
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+
+        UUID uid = p.getUniqueId();
+        diedInQuarry.add(uid);
+        removeShiftBar(uid);
+        if (endShiftOnDeath) {
+            PlayerInventory inv = p.getInventory();
+            inv.clear();
+            inv.setArmorContents(new ItemStack[4]);
+            inv.setItemInOffHand(null);
+            String base = shiftPath(uid);
+            dataCfg.set(base + ".date", todayStr());
+            dataCfg.set(base + ".tools", Collections.emptyList());
+            dataCfg.set(base + ".supplies", Collections.emptyList());
+            dataCfg.set(base + ".supplies-issued", true);
+            dataCfg.set(base + ".completed", true);
+            saveData();
+        }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerRespawn(PlayerRespawnEvent event) {
         Player p = event.getPlayer();
-        if (hasSnapshot(p.getUniqueId()) && !isQuarryWorld(event.getRespawnLocation().getWorld())) {
-            Bukkit.getScheduler().runTaskLater(this, () -> {
-                if (p.isOnline() && !isQuarryWorld(p.getWorld())) {
-                    exitQuarryShift(p);
-                }
-            }, 2L);
+        UUID uid = p.getUniqueId();
+        boolean hadQuarrySession = diedInQuarry.contains(uid) || hasSnapshot(uid);
+        if (!hadQuarrySession) return;
+
+        // Always respawn out of the Quarry into exitWorldName on death so dying is never a free Quarry teleport
+        if (event.getRespawnLocation() == null || isQuarryWorld(event.getRespawnLocation().getWorld())) {
+            World exit = Bukkit.getWorld(exitWorldName);
+            if (exit == null && !Bukkit.getWorlds().isEmpty()) exit = Bukkit.getWorlds().get(0);
+            if (exit != null && !isQuarryWorld(exit)) {
+                event.setRespawnLocation(exit.getSpawnLocation());
+            }
         }
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!p.isOnline()) return;
+            if (isQuarryWorld(p.getWorld())) {
+                sendToExit(p);
+            } else if (hasSnapshot(uid)) {
+                exitQuarryShift(p);
+            } else {
+                diedInQuarry.remove(uid);
+            }
+        }, 2L);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -783,11 +864,133 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
         });
     }
 
+    private boolean isProtectedLootBlock(Block b) {
+        if (b == null) return false;
+        Material t = b.getType();
+        if (t == Material.ENDER_CHEST
+            || t == Material.DECORATED_POT
+            || t == Material.SUSPICIOUS_SAND
+            || t == Material.SUSPICIOUS_GRAVEL
+            || t == Material.CHISELED_BOOKSHELF
+            || t == Material.JUKEBOX
+            || t == Material.LECTERN
+            || t.name().equals("VAULT")
+            || t.name().equals("TRIAL_SPAWNER")) {
+            return true;
+        }
+        BlockState state = b.getState();
+        return state instanceof Container || state instanceof Lootable;
+    }
+
+    private void warnBlockedContainer(Player p) {
+        long now = System.currentTimeMillis();
+        if (now - lastContainerWarnMs.getOrDefault(p.getUniqueId(), 0L) >= 2500L) {
+            lastContainerWarnMs.put(p.getUniqueId(), now);
+            p.sendMessage(color("&8[&aQuarry&8] &cStructure chests & loot containers are locked inside the State Quarry!"));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onCraftItem(CraftItemEvent event) {
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        event.setCancelled(true);
+        p.sendMessage(color("&8[&aQuarry&8] &cCrafting is disabled during a State Quarry shift."));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockPlace(BlockPlaceEvent event) {
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        Material placed = event.getBlockPlaced().getType();
+        if (placed != Material.TORCH && placed != Material.WALL_TORCH && placed != Material.SCAFFOLDING) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onInteractEntity(PlayerInteractEntityEvent event) {
+        if (!blockContainers) return;
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        Entity e = event.getRightClicked();
+        if (e instanceof InventoryHolder || e instanceof ItemFrame || e instanceof ArmorStand) {
+            event.setCancelled(true);
+            warnBlockedContainer(p);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onInteractAtEntity(PlayerInteractAtEntityEvent event) {
+        if (!blockContainers) return;
+        Player p = event.getPlayer();
+        if (!isQuarryWorld(p.getWorld())) return;
+        if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        Entity e = event.getRightClicked();
+        if (e instanceof ArmorStand || e instanceof InventoryHolder || e instanceof ItemFrame) {
+            event.setCancelled(true);
+            warnBlockedContainer(p);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onVehicleDamage(VehicleDamageEvent event) {
+        if (!blockContainers || !isQuarryWorld(event.getVehicle().getWorld())) return;
+        if (!(event.getVehicle() instanceof InventoryHolder)) return;
+        if (event.getAttacker() instanceof Player p && p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        event.setCancelled(true);
+        if (event.getAttacker() instanceof Player p) warnBlockedContainer(p);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onVehicleDestroy(VehicleDestroyEvent event) {
+        if (!blockContainers || !isQuarryWorld(event.getVehicle().getWorld())) return;
+        if (!(event.getVehicle() instanceof InventoryHolder)) return;
+        if (event.getAttacker() instanceof Player p && p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        event.setCancelled(true);
+        if (event.getAttacker() instanceof Player p) warnBlockedContainer(p);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onHangingBreak(HangingBreakEvent event) {
+        if (!blockContainers || !isQuarryWorld(event.getEntity().getWorld())) return;
+        event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onProtectedEntityDamage(EntityDamageEvent event) {
+        if (!blockContainers || !isQuarryWorld(event.getEntity().getWorld())) return;
+        Entity e = event.getEntity();
+        if (e instanceof ItemFrame || e instanceof ArmorStand || (e instanceof InventoryHolder && !(e instanceof Player))) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        if (!blockContainers || !isQuarryWorld(event.getLocation().getWorld())) return;
+        event.blockList().removeIf(this::isProtectedLootBlock);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        if (!blockContainers || !isQuarryWorld(event.getBlock().getWorld())) return;
+        event.blockList().removeIf(this::isProtectedLootBlock);
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent event) {
         Player p = event.getPlayer();
         if (!isQuarryWorld(p.getWorld())) return;
         if (p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE) return;
+        if (blockContainers && isProtectedLootBlock(event.getBlock())) {
+            event.setCancelled(true);
+            warnBlockedContainer(p);
+            return;
+        }
         if (event.getBlock().getType() == Material.SCAFFOLDING) {
             event.setDropItems(false);
             event.setExpToDrop(0);
@@ -943,11 +1146,14 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
                     }
                 }
             } else {
-                // Non-vendorable item: let player pick it up normally if not a kit item
+                // Non-vendorable item (e.g. enchanted loot, stew, maps): never enter Quarry kit inventory
+                event.setCancelled(true);
+                itemEntity.remove();
                 if (deliveredOrders > 0) {
-                    remaining.setAmount(remQty);
-                    itemEntity.setItemStack(remaining);
                     recordBatch(p.getUniqueId(), paidOrders, 0, deliveredOrders);
+                    String base = shiftPath(p.getUniqueId());
+                    dataCfg.set(base + ".earned-today", round2(dataCfg.getDouble(base + ".earned-today", 0.0) + round2(paidOrders)));
+                    dataCfg.set(base + ".shipped-today", dataCfg.getInt(base + ".shipped-today", 0) + deliveredOrders);
                 }
                 return;
             }
@@ -1145,7 +1351,8 @@ public final class GrandLandQuarryPlugin extends JavaPlugin implements Listener,
             String base = shiftPath(p.getUniqueId());
             String savedDate = dataCfg.getString(base + ".date", "");
             boolean done = dailyShiftEnabled && todayStr().equals(savedDate) && dataCfg.getBoolean(base + ".completed", false);
-            if (done && !p.hasPermission("grandlandquarry.admin")) {
+            boolean isCreativeAdmin = p.hasPermission("grandlandquarry.admin") && p.getGameMode() == GameMode.CREATIVE;
+            if (done && !isCreativeAdmin) {
                 p.sendMessage(color("&8[&aQuarry&8] &eYou've already finished today's Quarry shift! &7Come back tomorrow for a fresh set of State-Issued tools."));
                 return true;
             }
